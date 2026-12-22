@@ -1,0 +1,31 @@
+# Pilot: Structural vs functional dependence in Code LLMs (code-llm-pilot.md v1.0)
+seed: 42
+model:
+  id: Qwen/Qwen2.5-Coder-7B-Instruct
+  revision: c03e6d358207e414f1eca0bb1891e29f1db0e242   # HF snapshot used
+  dtype: float32          # deviation: CPU without native BF16 (Cascade Lake, no avx512_bf16/AMX); FP32 = full precision, not quantized
+  device: cpu
+  threads: 60
+  frozen: true            # eval(), torch.inference_mode(), no fine-tuning
+data:
+  families: {train: [T1, T2, T3, T4], dev: [T5, T6], test: [T7, T8]}
+  permutations: 6
+  outer_ops: ["^", "&", "|"]
+  polarities: [id, neg]
+behaviour:
+  tasks: [QS, QF, QN]
+  answer_mappings: [AyesBno, ByesAno]
+  score: "(m - m')/2, m = logP(A) - logP(B); >0 Yes; 0 = tie counted wrong"
+  system_prompt: "Qwen chat-template default (no system message supplied)"
+  assistant_prefix: ""   # candidate token follows '<|im_start|>assistant\n'
+probe:
+  read_position: "last token fully inside prefix ending with </code>"
+  layers: "0=embedding, 1..28 block outputs (pre final norm), 29=final_norm output"
+  C_grid: [0.01, 0.1, 1.0]
+  selection: "dev BA, equal weight over inputs and families; ties -> shallower layer, then smaller C"
+  shuffled_label_seeds: 20
+  bootstrap: {reps: 2000, seed: 42, unit: block (36 per family)}
+gates:   # Section 7, resource-allocation thresholds fixed before test
+  behaviour: {QS_BA_min: 0.80, QF_BA_min: 0.65, QN_BA_min: 0.65, QN_BA_each_test_family_gt: 0.50}
+  representation: {H_BA_min: 0.65, delta_min: 0.05, delta_positive_each_family: true, shuffled_no_same_advantage: true}
+  intervention: {dev_blocks_all4_QN_correct_min: 12, per_family_min: 4}
