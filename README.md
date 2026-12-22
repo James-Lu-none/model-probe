@@ -40,3 +40,13 @@ Intel Xeon Silver 4216 with 60 threads and no GPU. The model runs in FP32 becaus
 - Each program takes about 38 s: one shared-prefix forward plus 18 question prompts over a copied KV cache.
 - The dev and test splits take about 3 h each.
 - Train representations (prefix forward only) take well under 1 h.
+
+## Truth-table follow-up
+
+```bash
+python src/truth_table_diagnostic.py --parent /path/to/completed-pilot --output /path/to/new-diagnostic
+```
+
+The follow-up asks for the eight output bits once per A/B program on the parent's dev and test splits. It uses the recorded model and BF16/FP32 settings, greedy generation, a 32-token budget, no tools, and no gold outputs in the prompt. The report distinguishes valid format, exact truth tables, correct dependence inferred from a possibly inexact table, and balanced accuracy with invalid answers counted as errors. `direct_*` columns are always the original parent's direct-question answers.
+
+Pass `--model-id MODEL --revision FULL_COMMIT` to use another pinned checkpoint at the parent's precision. Each model has its own environment metadata and raw predictions. Devstral Small 2505 uses `mistral-common` for its official chat encoding, supplying the same single user message and no explicit system prompt. Other models use their own tokenizer chat template. This is a diagnostic on already evaluated templates.
