@@ -7,6 +7,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from experiment import atomic_json
+
 
 class RunLog:
     def __init__(self, run_dir: Path):
@@ -19,7 +21,7 @@ class RunLog:
         return self.state["steps"].get(step, {}).get("status") == "done"
 
     def _save(self):
-        self.path.write_text(json.dumps(self.state, indent=1))
+        atomic_json(self.path, self.state)
 
     @contextlib.contextmanager
     def step(self, name, inputs=None, seed=42, **extra):

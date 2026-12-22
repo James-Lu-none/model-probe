@@ -11,6 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from programs import INPUTS, generate, sha  # noqa: E402
 from runlog import RunLog  # noqa: E402
+from experiment import atomic_json, atomic_text, sha256  # noqa: E402
 
 
 def check_gates(rows):
@@ -177,13 +178,13 @@ def main():
         fails, audit = check_gates(rows)
         audit["gate_failures"] = fails
         audit["passed"] = not fails
-        with open(run / "programs.jsonl", "w") as f:
-            for r in rows:
-                f.write(json.dumps(r) + "\n")
+        atomic_text(run / "programs.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
+        audit["programs_sha256"] = sha256(run / "programs.jsonl")
+        audit["generator_sha256"] = sha256(Path(__file__).with_name("programs.py"))
         splits = {s: sorted({r["block_id"] for r in rows if r["split"] == s}) for s in ("train", "dev", "test")}
         splits["families"] = {f: next(r["split"] for r in rows if r["family"] == f) for f in sorted({r["family"] for r in rows})}
-        (run / "splits.json").write_text(json.dumps(splits, indent=1))
-        (run / "oracle_audit.json").write_text(json.dumps(audit, indent=1))
+        atomic_json(run / "splits.json", splits)
+        atomic_json(run / "oracle_audit.json", audit)
         print(json.dumps({k: audit[k] for k in ("counts", "truth_table_vs_expected_mismatches", "S0F1_conflicts", "block_label_failures", "passed")}, indent=1))
         print("truth tables:", {k: v for k, v in audit["truth_tables"].items() if k != "count_per_table"})
         print("dups:", {k: (len(audit[k]["within_split"]), len(audit[k]["cross_split"])) for k in audit if k.startswith("duplicates")})

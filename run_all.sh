@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # Full pipeline. Resumable: model_run skips programs with existing checkpoints.
-# Usage: bash run_all.sh [run_dir]   (default runs/run01)
+# Usage: bash run_all.sh [run_dir] [--device cuda --dtype bfloat16 --threads 8]
 set -euo pipefail
 cd "$(dirname "$0")"
-RUN=${1:-runs/run01}
-PY=.venv/bin/python
-mkdir -p "$RUN"
+RUN=${1:-runs/run02}
+if [ "$#" -gt 0 ]; then shift; fi
+PY=${PILOT_PYTHON:-.venv/bin/python}
+"$PY" src/experiment.py "$RUN" "$@"
+exec 9>"$RUN/.pipeline.lock"
+flock -n 9 || { echo "Another pipeline is active in $RUN" >&2; exit 1; }
 $PY -m pytest -q tests
-[ -f "$RUN/programs.jsonl" ] || $PY src/build_data.py --run "$RUN"
+[ -f "$RUN/oracle_audit.json" ] || $PY src/build_data.py --run "$RUN"
 [ -f "$RUN/environment.json" ] || $PY src/env_info.py "$RUN"
 [ -f "$RUN/smoke_report.json" ] || $PY src/smoke.py --run "$RUN"
 # ---- stage 3: train/dev only ----

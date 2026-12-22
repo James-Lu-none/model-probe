@@ -27,8 +27,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 import features as FE  # noqa: E402
 from programs import INPUTS  # noqa: E402
 from runlog import RunLog  # noqa: E402
+from experiment import atomic_text, check_data, code_hashes, load_config, lock_inputs, require_smoke, require_test_lock, run_identity  # noqa: E402
 
-CS = (0.01, 0.1, 1.0)
 CONV_LOG = []
 
 
@@ -68,7 +68,7 @@ def fit_lr(X, y, C, seed=42):
 class FeatureBank:
     """Builds every predictor's design matrix with transforms fit on train only."""
 
-    def __init__(self, run, main):
+    def __init__(self, run, main, splits):
         self.main = main
         self.src = [r["source"] for r in main]
         self.split = np.array([r["split"] for r in main])
@@ -82,12 +82,13 @@ class FeatureBank:
         pos = {r["program_id"]: k for k, r in enumerate(main)}
         self.available = []
         H = None
-        for s in ("train", "dev", "test"):
+        for s in splits:
             f = run / "features" / f"hidden_{s}.npy"
-            if not f.exists():
-                continue
             arr = np.load(f)
             ids = json.loads((run / "features" / f"hidden_{s}_ids.json").read_text())
+            expected = {r["program_id"] for r in main if r["split"] == s}
+            if arr.ndim != 3 or len(arr) != len(ids) or len(ids) != len(expected) or set(ids) != expected or not np.isfinite(arr).all():
+                raise ValueError(f"Invalid feature array or ID manifest: {s}")
             if H is None:
                 H = np.full((len(main),) + arr.shape[1:], np.nan, dtype=np.float32)
             for k, pid in enumerate(ids):
@@ -159,21 +160,24 @@ def summarize(df):
 
 
 def dev_mode(run, log):
+    if (run / "locked_config.yaml").exists():
+        raise ValueError("Dev selection is already locked; use a new run to change it")
+    cs = load_config(run)["probe"]["C_grid"]
     main = load(run)
-    bank = FeatureBank(run, main)
+    bank = FeatureBank(run, main, ("train", "dev"))
     n_layers = bank.Hraw.shape[1]
     rows = []
     with log.step("3_dev_probes", inputs={"programs.jsonl": file_hash(run / "programs.jsonl"),
                                           "hidden_train.npy": file_hash(run / "features" / "hidden_train.npy"),
                                           "hidden_dev.npy": file_hash(run / "features" / "hidden_dev.npy")}):
         for kind in ("text", "struct", "varpos", "combined"):
-            for C in CS:
+            for C in cs:
                 s = summarize(fit_eval(bank, bank.matrix(kind), C, ["dev"]))
                 rows.append(dict(predictor=kind, layer=None, C=C, dev_BA=s["mean"]["BA"], dev_AUROC=s["mean"]["AUROC"],
                                  **{f"BA_{f}": s[f]["BA"] for f in ("T5", "T6")}))
         for L in range(n_layers):
             X = bank.matrix("H", L)
-            for C in CS:
+            for C in cs:
                 s = summarize(fit_eval(bank, X, C, ["dev"]))
                 rows.append(dict(predictor="H", layer=L, C=C, dev_BA=s["mean"]["BA"], dev_AUROC=s["mean"]["AUROC"],
                                  **{f"BA_{f}": s[f]["BA"] for f in ("T5", "T6")}))
@@ -191,7 +195,7 @@ def dev_mode(run, log):
         base["key"] = list(zip(-base.dev_BA.round(10), base.C))
         best_b = base.sort_values("key").iloc[0]
         bh = []
-        for C in CS:
+        for C in cs:
             s = summarize(fit_eval(bank, bank.matrix("B+H", int(best_h.layer)), C, ["dev"]))
             bh.append(dict(predictor="B+H", layer=int(best_h.layer), C=C, dev_BA=s["mean"]["BA"], dev_AUROC=s["mean"]["AUROC"],
                            **{f"BA_{f}": s[f]["BA"] for f in ("T5", "T6")}))
@@ -208,12 +212,10 @@ def dev_mode(run, log):
             "B_plus_H": {"layer": int(best_h.layer), "C": float(best_bh["C"]), "dev_BA": float(best_bh["dev_BA"])},
             "rules_dev_BA": rules,
             "layer_index_note": "0=embedding output at read token; 1..28=decoder block outputs (pre final norm); 29=final_norm output",
-            "hashes": {"programs.jsonl": file_hash(run / "programs.jsonl"), "hidden_train.npy": file_hash(run / "features" / "hidden_train.npy"),
-                       "hidden_dev.npy": file_hash(run / "features" / "hidden_dev.npy"),
-                       "dev_probes.csv": file_hash(run / "dev_probes.csv")},
+            "hashes": lock_inputs(run), "code_sha256": code_hashes(),
             "convergence_retries": CONV_LOG,
         }
-        (run / "locked_config.yaml").write_text(yaml.safe_dump(locked, sort_keys=False))
+        atomic_text(run / "locked_config.yaml", yaml.safe_dump(locked, sort_keys=False))
         print(yaml.safe_dump(locked, sort_keys=False))
 
 
@@ -223,9 +225,10 @@ def boot_idx(blocks_by_fam, n=2000, seed=42):
 
 
 def test_mode(run, log):
+    lk = require_test_lock(run)
+    cfg = load_config(run)["probe"]
     main = load(run)
-    bank = FeatureBank(run, main)
-    lk = yaml.safe_load((run / "locked_config.yaml").read_text())
+    bank = FeatureBank(run, main, ("train", "dev", "test"))
     with log.step("4_test_probes", inputs={"locked_config.yaml": file_hash(run / "locked_config.yaml")}):
         L = lk["H"]["layer"]
         preds = {
@@ -247,7 +250,7 @@ def test_mode(run, log):
                     out.append(dict(predictor=k, split=s, family=fam, **v))
         # shuffled labels: 20 seeds, block-level A/B label swap on train only
         train_blocks = sorted({r["block_id"] for r in main if r["split"] == "train"})
-        for sd in range(20):
+        for sd in range(cfg["shuffled_label_seeds"]):
             rng = np.random.default_rng(1000 + sd)
             flip = dict(zip(train_blocks, rng.integers(0, 2, len(train_blocks)).astype(bool)))
             d = fit_eval(bank, bank.matrix("H", L), lk["H"]["C"], ["dev", "test"], label_flip=flip)
@@ -267,7 +270,7 @@ def test_mode(run, log):
         rows_b = []
         for s, fams in (("test", ("T7", "T8")), ("dev", ("T5", "T6"))):
             bl = {f: sorted({r["block_id"] for r in main if r["family"] == f}) for f in fams}
-            idx = boot_idx(bl)
+            idx = boot_idx(bl, n=cfg["bootstrap"]["reps"], seed=cfg["bootstrap"]["seed"])
             for f in fams:
                 blocks = bl[f]
                 bpos = {b: k for k, b in enumerate(blocks)}
@@ -298,6 +301,8 @@ def main():
     ap.add_argument("--mode", choices=["dev", "test"], required=True)
     a = ap.parse_args()
     run = Path(a.run)
+    check_data(run)
+    require_smoke(run, run_identity(run))
     log = RunLog(run)
     (dev_mode if a.mode == "dev" else test_mode)(run, log)
 

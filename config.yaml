@@ -6,7 +6,12 @@ model:
   dtype: float32          # deviation: CPU without native BF16 (Cascade Lake, no avx512_bf16/AMX); FP32 = full precision, not quantized
   device: cpu
   threads: 60
+  suffix_batch: 6
   frozen: true            # eval(), torch.inference_mode(), no fine-tuning
+smoke:
+  float32: {max_logprob_diff: 0.002, max_relative_hidden_diff: 0.002}
+  bfloat16: {max_logprob_diff: 0.15, max_relative_hidden_diff: 0.05}
+  float16: {max_logprob_diff: 0.04, max_relative_hidden_diff: 0.01}
 data:
   families: {train: [T1, T2, T3, T4], dev: [T5, T6], test: [T7, T8]}
   permutations: 6
@@ -29,3 +34,4 @@ gates:   # Section 7, resource-allocation thresholds fixed before test
   behaviour: {QS_BA_min: 0.80, QF_BA_min: 0.65, QN_BA_min: 0.65, QN_BA_each_test_family_gt: 0.50}
   representation: {H_BA_min: 0.65, delta_min: 0.05, delta_positive_each_family: true, shuffled_no_same_advantage: true}
   intervention: {dev_blocks_all4_QN_correct_min: 12, per_family_min: 4}
+  encoding: {min_balanced_accuracy: 0.50, min_semantic_agreement: 0.60}

@@ -1,3 +1,4 @@
 runs
+.venv/
 .pytest_cache
 *.pyc
