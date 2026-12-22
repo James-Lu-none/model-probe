@@ -1,6 +1,6 @@
 # Pilot: structural vs functional dependence in Code LLMs
 
-This directory implements `../code-llm-pilot.md` (v1.0). Each run lives in `runs/<run_id>/`, and new runs never overwrite old ones.
+This directory implements `../code-llm-pilot.md` (v1.0). Use separate run directories for changes to model, precision, data or code. Legacy run directories without a frozen configuration cannot be resumed by this version.
 
 ## Setup
 
@@ -15,7 +15,9 @@ Model: `Qwen/Qwen2.5-Coder-7B-Instruct`, revision `c03e6d358207e414f1eca0bb1891e
 ## Rerun
 
 ```bash
-bash run_all.sh runs/run01        # resumable; skips finished programs and data steps
+bash run_all.sh runs/cpu-fp32
+PILOT_PYTHON=/path/to/cuda-venv/bin/python \
+  bash run_all.sh /raid/your-project/runs/h100-bf16 --device cuda --dtype bfloat16 --threads 8
 ```
 
 | Stage | Command | Outputs |
@@ -27,7 +29,9 @@ bash run_all.sh runs/run01        # resumable; skips finished programs and data 
 | 4 test | `src/model_run.py --split test`, `collect`, `behavior_metrics RUN test`, `probes --mode test` | `test_behavior.parquet`, `test_probes.csv`, `test_probe_predictions.csv`, bootstrap reps |
 | 5 report | `src/report.py RUN` | `pilot_report.md`, `figures/`, `pair_metrics.csv`, `bootstrap.csv`, `run_manifest.json` |
 
-`status.json` records the status, input hashes, seed and duration of each step.
+The run freezes `config.yaml` and records the actual pinned model/tokenizer snapshot and environment. Inference verifies checkpoint identity before resuming. A passing smoke test is required before train/dev inference, and test entry points verify the dev lock against input and source digests. Test scores do not feed model selection. CUDA mode uses the first visible device; select it within an existing allocation with `CUDA_VISIBLE_DEVICES`.
+
+Smoke tolerances are fixed by dtype in `config.yaml`. The final answer-mapping check requires each test family/task's two encodings to reach balanced accuracy 0.50 and semantic agreement 0.60. These are pilot resource-allocation thresholds, not significance thresholds. Conflict tables distinguish explicit wrong answers and ties.
 
 ## Resources (measured, run01)
 

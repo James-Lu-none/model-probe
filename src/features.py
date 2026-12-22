@@ -42,12 +42,6 @@ def structural_features(src: str):
         return 1 + (max(map(depth, ch)) if ch else 0)
 
     counts = collections.Counter(type(n).__name__ for n in ast.walk(fn))
-    for n in ast.walk(fn):
-        if isinstance(n, ast.BinOp):
-            counts[type(n.op).__name__] += 1
-        if isinstance(n, ast.Compare):
-            for o in n.ops:
-                counts[type(o).__name__] += 1
 
     occ = collections.Counter()
     in_cond = collections.Counter()

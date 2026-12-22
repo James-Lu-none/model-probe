@@ -13,10 +13,10 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
-import yaml  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).parent))
 from behavior_metrics import subsets  # noqa: E402
+from experiment import atomic_json, atomic_text, check_data, load_config, require_smoke, require_test_lock, run_identity  # noqa: E402
 
 INK, MUTED, GRID = "#1f2328", "#6e7781", "#d0d7de"
 C1, C2, C3, C4 = "#2f6fb0", "#d0743c", "#3a9a6a", "#8a63b8"
@@ -36,6 +36,16 @@ def fmt(v, d=3):
     return "—" if v is None or (isinstance(v, float) and np.isnan(v)) else f"{v:.{d}f}"
 
 
+def encoding_checks(table, config):
+    return {
+        f"{r.family}/{task}": bool(r[f"{task}_BA_enc1"] >= config["min_balanced_accuracy"]
+                                   and r[f"{task}_BA_enc2"] >= config["min_balanced_accuracy"]
+                                   and r[f"{task}_enc_agree"] >= config["min_semantic_agreement"])
+        for _, r in table[~table.family.str.startswith("mean")].iterrows()
+        for task in ("QS_struct", "QF_main", "QN_main")
+    }
+
+
 def style(ax):
     for s in ("top", "right"):
         ax.spines[s].set_visible(False)
@@ -50,10 +60,11 @@ def main():
     run = Path(sys.argv[1])
     figs = run / "figures"
     figs.mkdir(exist_ok=True)
-    cfg = yaml.safe_load(Path("config.yaml").read_text())
-    lk = yaml.safe_load((run / "locked_config.yaml").read_text())
-    audit = json.loads((run / "oracle_audit.json").read_text())
-    smoke = json.loads((run / "smoke_report.json").read_text())
+    cfg = load_config(run)
+    lk = require_test_lock(run)
+    audit = check_data(run)
+    smoke = require_smoke(run, run_identity(run))
+    env = json.loads((run / "environment.json").read_text())
     bm = {s: pd.read_csv(run / f"{s}_behavior_metrics.csv") for s in ("dev", "test")}
     pp = {s: pd.read_parquet(run / f"{s}_behavior_paired.parquet") for s in ("dev", "test")}
     bb = {s: pd.read_parquet(run / f"{s}_behavior_bootstrap_reps.parquet") for s in ("dev", "test")}
@@ -224,8 +235,8 @@ def main():
         "QS_BA>=0.80": tmean.QS_struct_BA >= g["behaviour"]["QS_BA_min"],
         "QF_BA>=0.65": tmean.QF_main_BA >= g["behaviour"]["QF_BA_min"],
         "QN_BA>=0.65": tmean.QN_main_BA >= g["behaviour"]["QN_BA_min"],
-        "QN_BA_T7>0.5": bmrow("test", "T7").QN_main_BA > 0.5,
-        "QN_BA_T8>0.5": bmrow("test", "T8").QN_main_BA > 0.5,
+        "QN_BA_T7>0.5": bmrow("test", "T7").QN_main_BA > g["behaviour"]["QN_BA_each_test_family_gt"],
+        "QN_BA_T8>0.5": bmrow("test", "T8").QN_main_BA > g["behaviour"]["QN_BA_each_test_family_gt"],
     }
     pr = probes[probes.split == "test"].set_index(["predictor", "family"])
     H_mean, B_mean = pr.loc[("H", "mean")].BA, pr.loc[("B_star", "mean")].BA
@@ -234,17 +245,24 @@ def main():
     shuf = probes[probes.predictor.str.startswith("H_shuffled") & (probes.split == "test") & (probes.family == "mean")]
     shuf_delta = shuf.BA - B_mean
     rep_checks = {
-        "H_BA>=0.65": H_mean >= 0.65, "delta>=0.05": delta >= 0.05,
-        "delta_T7>0": d_f["T7"] > 0, "delta_T8>0": d_f["T8"] > 0,
-        "shuffled_no_same_advantage": bool((shuf_delta < 0.05).all()),
+        "H_BA>=0.65": H_mean >= g["representation"]["H_BA_min"],
+        "delta>=0.05": delta >= g["representation"]["delta_min"],
+        "delta_T7>0": not g["representation"]["delta_positive_each_family"] or d_f["T7"] > 0,
+        "delta_T8>0": not g["representation"]["delta_positive_each_family"] or d_f["T8"] > 0,
+        "shuffled_no_same_advantage": not g["representation"]["shuffled_no_same_advantage"]
+        or (len(shuf_delta) == cfg["probe"]["shuffled_label_seeds"]
+            and bool((shuf_delta < g["representation"]["delta_min"]).all())),
     }
-    iv_checks = {"dev_blocks>=12": icand["n_blocks"] >= 12,
-                 "T5>=4": icand["per_family"].get("T5", 0) >= 4, "T6>=4": icand["per_family"].get("T6", 0) >= 4}
-    data_ok = audit["passed"] and smoke.get("single_vs_batch_sign_flips") is None
+    iv_checks = {"dev_blocks>=12": icand["n_blocks"] >= g["intervention"]["dev_blocks_all4_QN_correct_min"],
+                 **{f"{f}>=4": icand["per_family"].get(f, 0) >= g["intervention"]["per_family_min"] for f in ("T5", "T6")}}
+    data_ok = audit["passed"] and smoke["passed"]
+    enc_checks = encoding_checks(bm["test"], g["encoding"])
     enc = {k: (tmean[f"{k}_BA_enc1"], tmean[f"{k}_BA_enc2"]) for k in ("QS_struct", "QF_main", "QN_main")}
     groups = {"data": data_ok, "behaviour": all(beh_checks.values()), "representation": all(rep_checks.values()),
               "intervention": all(iv_checks.values())}
-    if all(groups.values()):
+    delta_lo, delta_hi = get_ci("test", "mean", "probe_delta")
+    replicate_before_expansion = bool(delta_lo <= 0 <= delta_hi)
+    if all(groups.values()) and all(enc_checks.values()):
         decision = "GO"
     elif not data_ok:
         decision = "STOP (fix implementation)"
@@ -255,10 +273,10 @@ def main():
 
     manifest = {"created": datetime.now(timezone.utc).isoformat(), "decision": decision, "gates": {
         "behaviour": {k: bool(v) for k, v in beh_checks.items()}, "representation": {k: bool(v) for k, v in rep_checks.items()},
-        "intervention": {k: bool(v) for k, v in iv_checks.items()}, "data": bool(data_ok)},
+        "intervention": {k: bool(v) for k, v in iv_checks.items()}, "encoding": enc_checks, "data": bool(data_ok)},
+        "replicate_before_expansion": replicate_before_expansion,
         "files": {p.name: fh(p) for p in sorted(run.glob("*")) if p.is_file() and p.suffix in (".jsonl", ".json", ".csv", ".parquet", ".yaml", ".md") and p.name != "run_manifest.json"},
         "status": json.loads((run / "status.json").read_text())}
-    (run / "run_manifest.json").write_text(json.dumps(manifest, indent=1))
 
     # ---------------- markdown
     def brow_line(s, fam):
@@ -286,8 +304,8 @@ def main():
     shuf_all = probes[probes.predictor.str.startswith("H_shuffled") & (probes.family == "mean")]
     chk = lambda b: "✅" if b else "❌"  # noqa: E731
     md = []
-    md += [f"# Pilot report — structural vs functional dependence (run01)", "",
-           f"Generated {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}. Plan: `code-llm-pilot.md` v1.0. Model: `{cfg['model']['id']}` @ `{cfg['model']['revision'][:12]}`, FP32 on CPU, frozen.",
+    md += [f"# Pilot report — structural vs functional dependence ({run.name})", "",
+           f"Generated {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}. Plan: `code-llm-pilot.md` v1.0. Model: `{env['model_id']}` @ `{env['model_revision'][:12]}`, {env['dtype_used']} on {env['gpu'] or env['device']}, frozen.",
            "", "Labels used for every number: **[measured]** model or classifier output on this run; **[exact]** mathematical/enumerated check; **[estimate]** projection.", "",
            f"## Decision: **{decision}**", ""]
     md += ["| Gate group | Check | Value | Pass |", "|---|---|---|---|"]
@@ -302,6 +320,9 @@ def main():
            f"| | shuffled-label H has no comparable advantage (all 20 seeds Δ < 0.05) | max shuffled BA {fmt(shuf.BA.max())} | {chk(rep_checks['shuffled_no_same_advantage'])} |",
            f"| Intervention sample (dev) | ≥ 12 blocks with all 4 focal Q-N correct, ≥ 4 per family | {icand['n_blocks']} ({icand['per_family']}) | {chk(all(iv_checks.values()))} |", ""]
     md += ["Thresholds are the plan's pre-registered resource-allocation thresholds (copied into `config.yaml` before the test split was run); they carry no statistical power guarantee.", ""]
+    md += [f"Answer-mapping gate: each task and test family must reach BA ≥ {g['encoding']['min_balanced_accuracy']} for both encodings and semantic agreement ≥ {g['encoding']['min_semantic_agreement']}: {chk(all(enc_checks.values()))}.", ""]
+    if replicate_before_expansion:
+        md += ["The test Δ interval includes zero. Replicate on new templates before expanding activation interventions.", ""]
 
     md += ["## 1. Data [exact]", "",
            f"- {audit['counts']['total']} programs (train/dev/test = {audit['counts']['by_split']}); every block has A, B, A0, B0.",
@@ -321,7 +342,7 @@ def main():
            f"- {smoke['mean_seconds_per_program_full_behaviour']} s / program (1 prefix + 18 prompts), peak RSS {smoke['peak_rss_gb']} GB. See `smoke_report.md`.", ""]
 
     md += ["## 3. Behaviour (RQ1) [measured]", "",
-           "BA = balanced accuracy on the calibrated score (m − m′)/2; ties counted wrong. Brackets: 2.5–97.5% block bootstrap (2,000 reps, seed 42) — describes sensitivity within these templates only.", "",
+           "BA = balanced accuracy on the calibrated score (m − m′)/2; ties counted wrong. The conflict columns give the literal answer rates; tie and total error rates are in the metrics CSV. Brackets: 2.5–97.5% block bootstrap, describing sensitivity within these templates only.", "",
            "| split | family | Q-S BA | Q-F BA | Q-N BA | conflict: Q-F Yes | conflict: Q-N No | policy 4/4 | w 2/2 |", "|---|---|---|---|---|---|---|---|---|"]
     for s, fs in (("dev", ("T5", "T6")), ("test", ("T7", "T8"))):
         for f in fs:
@@ -368,20 +389,20 @@ def main():
             md += [f"**{name}** — `{cid}`", "", "```python", src_of(cid).rstrip(), "```", ""]
 
     md += ["## 7. Deviations from the plan", "",
-           "1. **Hardware**: no GPU on the workstation. The model ran in **FP32 on CPU** (60 threads). The plan prefers BF16/FP16; this CPU (Xeon Silver 4216) has no native BF16, so FP32 was used. FP32 is higher precision, not a substitute model or quantisation. GPU/VRAM fields in `environment.json` are null.",
+           f"1. **Hardware**: {env['host']}, {env['gpu'] or env['device']}, {env['dtype_used']}, {env['torch_threads']} CPU threads. See `environment.json`.",
            "2. **Prefix KV-cache reuse**: each program's shared prefix is run once and its KV cache is copied for the 18 suffix prompts. Equivalence to uncached single forwards was checked in the smoke test (max |Δ log p| above, no sign flips).",
            "3. **Fixed assistant opening** = the chat template's generation prompt (`<|im_start|>assistant\\n`), with the default Qwen system message (no custom system prompt).",
            "4. **Final layer**: hooks store all 28 decoder-block outputs **before** the final RMSNorm (layers 1–28) and the final-norm output separately (layer 29). Layer 0 = embedding output.",
            "5. **Exploratory quantifier question** (5.3 last paragraph) was not run in this round.",
            "6. Train programs were run for representations only (no train behaviour), as the plan specifies.",
            "7. The bootstrap resamples blocks for behaviour and for probe predictions from models fitted once on train (classifiers were not refitted per bootstrap replicate).",
-           "8. **Pipeline debug on synthetic hidden states** (scratch directory, not part of this run): to check that the code runs end to end before the real lock, the probe/report code was run once on random hidden vectors. "
-           "The text/structure/var-position baselines do not depend on the model, so their test scores were seen before `locked_config.yaml` was written. B* selection is a fixed dev-only rule and no baseline code or setting was changed afterwards.",
-           "9. The 'tie → wrong' rule is applied to the calibrated score; per-encoding BAs use the sign of each single margin.", ""]
+           "8. Ties count as wrong for the calibrated score and per-encoding balanced accuracy. A pair of ties is not semantic agreement.", ""]
     md += ["## 8. Files", "", "`programs.jsonl`, `splits.json`, `oracle_audit.json`, `environment.json`, `smoke_report.md`, `prompt_examples.jsonl`, "
            "`dev_behavior.parquet`, `test_behavior.parquet` (+ `_paired`), `features/`, `dev_probes.csv`, `locked_config.yaml`, `test_probes.csv`, "
            "`test_probe_predictions.csv`, `pair_metrics.csv`, `bootstrap.csv`, `figures/`, `run_manifest.json`, `status.json`.", ""]
-    (run / "pilot_report.md").write_text("\n".join(md))
+    atomic_text(run / "pilot_report.md", "\n".join(md))
+    manifest["files"]["pilot_report.md"] = fh(run / "pilot_report.md")
+    atomic_json(run / "run_manifest.json", manifest)
     print("decision:", decision)
     print(json.dumps(manifest["gates"], indent=1))
 

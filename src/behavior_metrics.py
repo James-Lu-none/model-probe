@@ -13,24 +13,29 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).parent))
+from experiment import load_config, require_test_lock  # noqa: E402
 
 
 def paired(df):
     a = df[df.answer_mapping == "AyesBno"].set_index(["program_id", "task", "queried_input"])
     b = df[df.answer_mapping == "ByesAno"].set_index(["program_id", "task", "queried_input"])
-    assert len(a) == len(b)
+    if not a.index.is_unique or not b.index.is_unique or set(a.index) != set(b.index) or len(a) + len(b) != len(df):
+        raise ValueError("Expected exactly one row per item and answer mapping")
     b = b.loc[a.index]
-    out = a[["block_id", "family", "split", "variant", "slot", "gold"]].copy()
+    keys = ["block_id", "family", "split", "variant", "slot", "gold"]
+    if not a[keys].equals(b[keys]) or not np.isfinite(df.margin_AminusB).all():
+        raise ValueError("Mismatched item metadata or nonfinite answer margin")
+    out = a[keys].copy()
     out["m"] = a.margin_AminusB
     out["m_swap"] = b.margin_AminusB
     out["score"] = (a.margin_AminusB - b.margin_AminusB) / 2
     out["pred_yes"] = np.where(out.score > 0, 1, np.where(out.score < 0, 0, -1))  # -1 tie
     out["correct"] = (out.pred_yes == out.gold).astype(int)
-    out["enc1_yes"] = (a.margin_AminusB > 0).astype(int)       # A=Yes encoding
-    out["enc2_yes"] = (b.margin_AminusB < 0).astype(int)       # B=Yes encoding: A wins means No
+    out["enc1_yes"] = np.where(a.margin_AminusB > 0, 1, np.where(a.margin_AminusB < 0, 0, -1))
+    out["enc2_yes"] = np.where(b.margin_AminusB < 0, 1, np.where(b.margin_AminusB > 0, 0, -1))
     out["enc1_correct"] = (out.enc1_yes == out.gold).astype(int)
     out["enc2_correct"] = (out.enc2_yes == out.gold).astype(int)
-    out["enc_agree"] = (out.enc1_yes == out.enc2_yes).astype(int)
+    out["enc_agree"] = ((out.enc1_yes == out.enc2_yes) & (out.enc1_yes >= 0)).astype(int)
     return out.reset_index()
 
 
@@ -75,8 +80,11 @@ def metrics_for(p):
         m[f"{k}_n"] = len(g)
     main = p[p.variant.isin(["A", "B"])]
     conflict = main[((main.variant == "A") & (main.slot == "u")) | ((main.variant == "B") & (main.slot == "v"))]
-    m["conflict_QF_yes_rate"] = (conflict[conflict.task == "QF"].pred_yes != 0).mean()   # ties count as error
-    m["conflict_QN_no_rate"] = (conflict[conflict.task == "QN"].pred_yes != 1).mean()
+    for task, wrong in (("QF", 1), ("QN", 0)):
+        pred = conflict[conflict.task == task].pred_yes
+        m[f"conflict_{task}_{'yes' if wrong else 'no'}_rate"] = (pred == wrong).mean()
+        m[f"conflict_{task}_tie_rate"] = (pred == -1).mean()
+        m[f"conflict_{task}_error_rate"] = (pred.isin((wrong, -1))).mean()
     m["conflict_n"] = int((conflict.task == "QF").sum())
     # policy pair all-correct (4 QN judgements A/B x u/v), and w both correct
     qn = main[main.task == "QN"]
@@ -92,7 +100,7 @@ def metrics_for(p):
         for orig, ctl in (("A", "A0"), ("B", "B0")):
             o = t.xs(orig, level="variant")
             c = t.xs(ctl, level="variant").loc[o.index]
-            agree.append((o.pred_yes.values == c.pred_yes.values))
+            agree.append((o.pred_yes.values == c.pred_yes.values) & (o.pred_yes.values >= 0))
             both.append((o.correct.values == 1) & (c.correct.values == 1))
         m[f"stability_{task}_agree"] = float(np.concatenate(agree).mean())
         m[f"stability_{task}_both_correct"] = float(np.concatenate(both).mean())
@@ -163,6 +171,8 @@ def bootstrap(p, n=2000, seed=42):
 def main():
     run = Path(sys.argv[1])
     split = sys.argv[2]
+    if split == "test":
+        require_test_lock(run)
     df = pd.read_parquet(run / f"{split}_behavior.parquet")
     p = paired(df)
     p.to_parquet(run / f"{split}_behavior_paired.parquet")
@@ -170,7 +180,8 @@ def main():
     t.to_csv(run / f"{split}_behavior_metrics.csv", index=False)
     (run / f"{split}_confusion.json").write_text(json.dumps(confusion_tables(p), indent=1))
     (run / f"{split}_intervention_candidates.json").write_text(json.dumps(intervention_candidates(p), indent=1))
-    bs = bootstrap(p)
+    cfg = load_config(run)["probe"]["bootstrap"]
+    bs = bootstrap(p, n=cfg["reps"], seed=cfg["seed"])
     bs.to_parquet(run / f"{split}_behavior_bootstrap_reps.parquet")
     with pd.option_context("display.width", 250, "display.max_columns", 80):
         print(t.T.to_string())

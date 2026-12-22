@@ -117,14 +117,16 @@ def program_prompts(tok, row):
     pref = {tuple(p["ids"][: pos + 1]) for p in out}
     assert len(pref) == 1, "prefix token ids differ across prompts"
     for p in out:
-        if not all(p["cand_ids"].values()):
-            raise ValueError("Answer candidate has no tokens")
+        if not all(p["cand_ids"].values()) or p["cand_ids"]["A"] == p["cand_ids"]["B"]:
+            raise ValueError("Answer candidates must have distinct nonempty token sequences")
     return out, pos
 
 
 @torch.inference_mode()
 def run_program(tok, model, cap, row, behaviour=True, suffix_batch=6):
     prompts, pos = program_prompts(tok, row)
+    if any(len(p["ids"]) + max(map(len, p["cand_ids"].values())) > model.config.max_position_embeddings for p in prompts):
+        raise ValueError(f"Prompt and candidate exceed model context: {row['program_id']}")
     device = model.device
     prefix = torch.tensor([prompts[0]["ids"][: pos + 1]], device=device)
     cap.pos, cap.active = pos, True
