@@ -41,6 +41,30 @@ class TestControls(unittest.TestCase):
         self.assertTrue(all(r['target'] not in r['source'].split(':', 1)[1]
                             for r in self.rows if r['variant'] == '000'))
 
+    def test_matched_rhs_and_lookup(self):
+        for start in range(0, len(self.rows), 4):
+            group = self.rows[start:start+4]
+            self.assertEqual(len({controls.masked_key(r) for r in group}), 1)
+            self.assertEqual(len({r['source'].splitlines()[-1] for r in group}), 1)
+            expr = [tuple(line.split(' = ')[1] for line in r['source'].splitlines()[1:4])
+                    for r in group]
+            for lo, hi in [(1, 2), (2, 3)]:
+                self.assertCountEqual(expr[lo], expr[hi])
+                self.assertEqual(sum(x != y for x, y in zip(expr[lo], expr[hi])), 2)
+        for edge in controls.masked_lookup(self.rows).values():
+            for split in ('dev', 'test'):
+                self.assertEqual(edge[split], dict(n=288, correct=144, BA=.5))
+
+    def test_legacy_return_switch_is_rejected_even_when_gold_is_valid(self):
+        g = {r['variant']: r.copy() for r in self.rows[:4]}
+        row = g['111']
+        # Old shortcut: keep the assignments of 110, return the other expression.
+        source = g['110']['source'].replace('return a ^ z', 'return c ^ z')
+        self.assertEqual(controls.label(source, row['target']), ('111', row['truth_table'], row['witness']))
+        row.update(source=source, returned='c', return_position=2)
+        with self.assertRaisesRegex(ValueError, 'masked key'):
+            controls.check_quartet(('example', 'u'), g)
+
     def test_boundary_and_wording(self):
         for r in (self.rows[1], self.original[0]):
             ids, meta, examples = lsf_run.prefix(Tokenizer(), r)

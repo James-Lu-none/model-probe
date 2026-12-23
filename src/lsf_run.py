@@ -138,7 +138,7 @@ def collect(parent, archive, root, key):
     frame.to_parquet(root/'raw.parquet', index=False)
     behavior.report(frame, root, name, rev)
     atomic_json(root/'collection.json', dict(
-        model_key=key, model_id=name, revision=rev, direct_zip_sha256=sha256(archive),
+        design=controls.DESIGN, model_key=key, model_id=name, revision=rev, direct_zip_sha256=sha256(archive),
         parent_programs_sha256=DATA_SHA, parent_lock_sha256=sha256(parent/'locked_config.yaml'),
         files={str(p.relative_to(root)): sha256(p) for p in root.rglob('*') if p.is_file()},
         sources={p.name: sha256(p) for p in Path(__file__).parent.glob('*.py')}))
@@ -147,6 +147,8 @@ def collect(parent, archive, root, key):
 def probe(root):
     import lsf_probes
     meta = json.loads((root/'collection.json').read_text())
+    if meta.get('design') != controls.DESIGN:
+        raise ValueError('This probe requires a fresh matched-RHS collection, not legacy hidden states')
     if (meta['model_id'], meta['revision']) != MODELS[meta['model_key']]:
         raise ValueError('Invalid model metadata')
     for name, digest in meta['files'].items():

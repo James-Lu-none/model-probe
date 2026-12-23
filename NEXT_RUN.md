@@ -1,36 +1,33 @@
-# 本輪增量｜區分變數出現、結構路徑與功能影響
+# LSF v2｜固定回傳位置，交換右側算式
 
-五個模型的原始直接問答已完成。本輪只跑 Qwen 32B Coder、72B Instruct，沿用 T1–T8。舊 ZIP 重算 A/B margin，不重跑舊問答。不開 T9/T10，不做 activation patching。
+分支 `codex/lsf-matched-rhs`。同組四支程式固定查詢變數、賦值左側順序及整行 return。100→110、110→111 各交換兩個右側算式。題目、標籤和 T1–T8 切分不變，結果仍屬探索性。
 
-## 1. 新增對照
+## 1. CPU 驗收
 
-以下以 x 為查詢目標，三位數依序是 L（函式本體提及）、S（有回傳路徑）、F（影響輸出）。
-
-```python
-a = y
-b = x if x == y else y
-c = x if x != y else y
-# 100 回傳 a ^ z，110 回傳 b ^ z，111 回傳 c ^ z
-# 000 將 b、c 右邊所有 x 換成 0，回傳 a ^ z
-```
-
-每次只問一題。新增 QL、無私密詞彙的全稱 QINV、私密輸入可能改變輸出的 QLEAK，搭配 QS、QF、QN 和雙映射。QINV、QN 的 margin 反向後再比較。只有標籤改變的邊能解讀為方向正確，其餘衡量漂移。
-
-## 2. 工作站執行
-
-切到 `codex/dependence-controls`。原 GPU 環境設定 PARENT＝原始已鎖定的 7B BF16 pilot 目錄，ZIP＝direct-results.zip 路徑，OUT＝新輸出根目錄。先跑測試，確認 tiny Qwen 測試有執行。32B 單卡，72B 限兩張可見 GPU，每卡至少 74 GiB 可用。每模型各執行一次下列命令。
+在專案根目錄使用原工作站環境。PARENT 指向原始已鎖定的 7B BF16 pilot，ZIP 指向 `direct-results.zip`，OUT 使用新的空目錄。保留舊 run，勿複製舊 hidden.npy 或 probe。
 
 ```bash
 set -euo pipefail
 : "${PARENT:?}" "${ZIP:?}" "${OUT:?}"
-python -m pytest -q tests
-MODEL=qwen32  # 第二次改 qwen72
-python src/lsf_run.py collect --model "$MODEL" --parent "$PARENT" --direct-zip "$ZIP" --output "$OUT/$MODEL"
-OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1 python src/lsf_run.py probe --run "$OUT/$MODEL"
+python -m pytest -q -rs tests
+python src/lsf_controls.py
 ```
 
-## 3. 驗收與打包
+確認 tiny Qwen 測試有執行。驗收 576 組、2,304 支程式，`joint_keys_balanced=true`，遮掉右側算式的 L/S/F 查表基線在 dev、test 都為 144/288。未通過先停下檢查。
 
-- 每模型 576 組四聯對照，dev/test 合計 raw 13,824 筆、paired 6,912 筆。檢查 balanced、by_state、wording、original 與 controls 的 margin 明細和分家族摘要。
-- hidden 首維應為 2,880（原 A/B 576 加新程式 2,304）。核對 layers.json、readouts.json。probe 分原始 F、000/100、100/110、110/111 四項，僅用 dev 選層。T7/T8 已看過，按探索結果呈現。
-- 將兩個模型目錄、probes/、commit、測試與執行紀錄及失敗清單打包成 `lsf-results.zip`。hidden.npy 留工作站並保留雜湊，不打包權重。
+## 2. 重新收集及訓練 probe
+
+32B 單卡，72B 僅兩張可見 GPU、每卡至少 74 GiB 可用。各執行一次，第二次把 MODEL 改成 qwen72。
+
+```bash
+MODEL=qwen32
+RUN="$OUT/$MODEL"
+python src/lsf_run.py collect --model "$MODEL" --parent "$PARENT" --direct-zip "$ZIP" --output "$RUN"
+OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1 python src/lsf_run.py probe --run "$RUN"
+```
+
+原 A/B 問答沿用 ZIP。每模型核對 `collection.json` 的 design 為 `lsf-matched-rhs-v2`、raw 13,824 筆、paired 6,912 筆、hidden 首維 2,880。只用 dev 選層，保留完整文字和結構基線。
+
+## 3. 交付
+
+將兩個 run 目錄（含 audit、inputs、分數、margin、probes、manifest）、commit、命令、測試和失敗紀錄打包為 `lsf-results-v2.zip`。hidden.npy 留工作站並保留雜湊。暫不開 T9/T10 或做 activation patching。
