@@ -23,7 +23,7 @@ QUESTION = 'For this call, x = {x}, y = {y}, and z = {z}. What integer does the 
 ANSWERS = ('0', '1')
 
 
-def encode_question(tok, message):
+def encode_question(tok, message, answers=ANSWERS):
     """Verify candidate tokens extend the real chat prefix for this model."""
     if isinstance(tok, MistralChat):
         from mistral_common.protocol.instruct.messages import AssistantMessage, UserMessage
@@ -32,7 +32,7 @@ def encode_question(tok, message):
         user = UserMessage(content=message)
         prefix = tok.tokenizer.encode_chat_completion(ChatCompletionRequest(messages=[user])).tokens
         candidates = {}
-        for answer in ANSWERS:
+        for answer in answers:
             request = ChatCompletionRequest(messages=[user, AssistantMessage(content=answer, prefix=True)])
             full = tok.tokenizer.encode_chat_completion(request).tokens
             if full[:len(prefix)] != prefix:
@@ -42,11 +42,11 @@ def encode_question(tok, message):
         chat = tok.apply_chat_template([{'role': 'user', 'content': message}], tokenize=False,
                                        add_generation_prompt=True)
         prefix = tok(chat, add_special_tokens=False)['input_ids']
-        candidates = {answer: candidate_ids(tok, chat, answer) for answer in ANSWERS}
+        candidates = {answer: candidate_ids(tok, chat, answer) for answer in answers}
     if not prefix or any(not seq or tok.decode(seq, skip_special_tokens=True).strip() != answer
                          for answer, seq in candidates.items()):
-        raise ValueError(f'Candidate token sequences do not decode to 0 and 1: {candidates}')
-    if candidates['0'] == candidates['1']:
+        raise ValueError(f'Candidate token sequences do not decode to {answers}: {candidates}')
+    if len(candidates) != 2 or candidates[answers[0]] == candidates[answers[1]]:
         raise ValueError('The two answers have identical token sequences')
     return prefix, candidates
 
