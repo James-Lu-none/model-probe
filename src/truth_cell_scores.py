@@ -78,9 +78,9 @@ def score_candidates(model, prompts, batch_size):
             log_probs = torch.log_softmax(logits, dim=-1)
             requests = [(b, i, label, target) for b, (_, mappings) in enumerate(batch)
                         for i, label, target in mappings]
-            indexes = torch.tensor([r[0] for r in requests], device=model.device)
-            targets = torch.tensor([r[3] for r in requests], device=model.device)
-            steps = torch.arange(length, device=model.device)
+            indexes = torch.tensor([r[0] for r in requests], device=log_probs.device)
+            targets = torch.tensor([r[3] for r in requests], device=log_probs.device)
+            steps = torch.arange(length, device=log_probs.device)
             values = log_probs[indexes[:, None], steps[None, :], targets].sum(1).tolist()
             for (_, i, label, _), value in zip(requests, values, strict=True):
                 if not math.isfinite(value):
@@ -129,11 +129,17 @@ def main():
     parser.add_argument('--batch-size', type=int, default=24)
     parser.add_argument('--model-id')
     parser.add_argument('--revision')
+    parser.add_argument('--shard-gpus', type=int, default=1)
+    parser.add_argument('--memory-limit-gib', type=int, default=74, help='per-GPU weight-placement limit when sharding')
     args = parser.parse_args()
     if args.batch_size < 1:
         parser.error('--batch-size must be positive')
     if (args.model_id is None) != (args.revision is None) or (args.revision and not re.fullmatch(r'[0-9a-f]{40}', args.revision)):
         parser.error('--model-id and a full 40-character --revision are required together')
+    if args.shard_gpus < 1 or args.memory_limit_gib < 1:
+        parser.error('--shard-gpus and --memory-limit-gib must be positive')
+    if args.shard_gpus > 1 and args.model_id is None:
+        parser.error('Sharding requires --model-id and --revision')
 
     parent = args.parent
     check_data(parent)
@@ -146,8 +152,13 @@ def main():
     direct = direct_records(parent, counts)
     args.output.mkdir(parents=True, exist_ok=False)
     started = time.monotonic()
-    context = setup_model(parent, args.output, args.model_id, args.revision)
-    tok, model = load_truth_model(context)
+    if args.shard_gpus > 1:
+        from sharded_truth_model import load_sharded_truth_model
+        context, tok, model = load_sharded_truth_model(parent, args.output, args.model_id, args.revision,
+                                                      args.shard_gpus, args.memory_limit_gib)
+    else:
+        context = setup_model(parent, args.output, args.model_id, args.revision)
+        tok, model = load_truth_model(context)
     config = load_config(context)
     tolerance = config['smoke'][config['model']['dtype']]['max_logprob_diff']
     smoke = smoke_check(tok, model, next(r for r in programs if r['split'] == 'train'), args.batch_size, tolerance)
@@ -187,6 +198,9 @@ def main():
                        'locked_config.yaml', 'dev_behavior_paired.parquet', 'test_behavior_paired.parquet')},
         source_sha256=sha256(Path(__file__)), environment=json.loads((context / 'environment.json').read_text()),
         model_settings_sha256=sha256(context / 'config.yaml'), slurm_job_id=os.environ.get('SLURM_JOB_ID'),
+        peak_cuda_bytes={str(i): {'allocated': torch.cuda.max_memory_allocated(i),
+                                  'reserved': torch.cuda.max_memory_reserved(i)} for i in range(args.shard_gpus)}
+        if args.shard_gpus > 1 else None,
         seconds=round(time.monotonic() - started, 1), splits=stats))
     print(json.dumps(stats, indent=2), flush=True)
 
