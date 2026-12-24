@@ -223,6 +223,8 @@ class Confirm(unittest.TestCase):
             args = (p, "primary", plan, "frozen")
             run.stage_data(*args, lambda: scorer)
             (p/"primary.sha256").unlink()
+            with self.assertRaisesRegex(ValueError, "stage seal"):
+                run.stage_data(*args)
             raw = p/"raw/primary/0001.json"
             raw.unlink()
             run.stage_data(*args, lambda: scorer)
@@ -232,9 +234,12 @@ class Confirm(unittest.TestCase):
                 run.stage_data(*args)
 
     def test_offline_reconstruction_and_invalid(self):
+        def fake_tokenizer(spec):
+            return CharTokenizer(), None, dict(tokenizer_revision=spec.revision)
+
         for rule in ("F", "M"):
             with tempfile.TemporaryDirectory() as tmp, \
-                    patch.object(run, "tokenizer", return_value=(CharTokenizer(), None, {})), \
+                    patch.object(run, "tokenizer", side_effect=fake_tokenizer), \
                     patch.object(run, "cuda_scorer", return_value=(lambda q: self.fake(q, rule), {})):
                 root = Path(tmp)/"run"
                 run.execute("freeze", root)

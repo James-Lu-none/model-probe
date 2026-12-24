@@ -1,66 +1,16 @@
-"""LSF confirmatory pilot. Only 'run' can load weights. 'analyze' is CPU-only."""
+"""LSF CLI and per-model pipeline. Raw replay never loads a tokenizer or weights."""
 import argparse
 import fcntl
-import hashlib
 import json
-import platform
-import subprocess
 from collections import Counter, defaultdict
 from pathlib import Path
 
-import numpy as np
-
+from adapters.base import cuda_scorer, encode, tokenizer
 from experiment import atomic_json, atomic_text, sha256
-from lsf_confirm_data import CONFIG, check_history, equivalent, generate, questions, require
+from lsf_confirm_data import CONFIG, generate, questions, require
+from lsf_confirm_io import audit, digest, lines, provenance, read, seal, unseal
 from lsf_confirm_stats import analyze_qf, diagnose, paired, replication
-from prompts import candidate_ids
-
-ROOT = Path(__file__).resolve().parents[1]
-
-
-def digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
-
-
-def lines(rows):
-    return "".join(json.dumps(r, sort_keys=True, allow_nan=False) + "\n" for r in rows)
-
-
-def read(path):
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def git(*args):
-    return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
-
-
-def provenance():
-    require(np.__version__ == CONFIG["numpy"], "requires NumPy 2.3.5")
-    require(not git("status", "--porcelain", "--", "src"), "dirty source tree")
-    return dict(commit=git("rev-parse", "HEAD"), config=CONFIG,
-                sources={p.name: sha256(p) for p in sorted((ROOT/"src").glob("*.py"))})
-
-
-def tokenizer():
-    from transformers import AutoTokenizer
-    from model_run import snapshot, runtime_packages
-    path = snapshot({"model": {"id": CONFIG["model"], "revision": CONFIG["revision"]}})
-    tok = AutoTokenizer.from_pretrained(path, local_files_only=True)
-    runtime = dict(packages=runtime_packages(), python=platform.python_version(),
-                   template=tok.chat_template, tokenizer_revision=path.name)
-    return tok, path, runtime
-
-
-def encode(tok, q):
-    chat = tok.apply_chat_template([dict(role="user", content=q["message"])],
-                                   tokenize=False, add_generation_prompt=True)
-    ids = tok(chat, add_special_tokens=False)["input_ids"]
-    labels = "01" if q["mapping"] == "numeric" else "AB"
-    candidates = {c: candidate_ids(tok, chat, c) for c in labels}
-    require(ids and len({tuple(v) for v in candidates.values()}) == 2 and
-            all(len(v) == 1 and tok.decode(v).strip() == c for c, v in candidates.items()),
-            "invalid single-token continuation")
-    return dict(**q, rendered=chat, prompt_ids=ids, candidate_ids=candidates)
+from model_registry import DEFAULT_CONFIG, ModelSpec, binding, load_suite
 
 
 def lengths(plan, rows):
@@ -80,39 +30,47 @@ def lengths(plan, rows):
         lengths=dict(Counter(len(q["prompt_ids"]) for q in plan)))
 
 
-def audit(rows):
-    counts = Counter(kind for kind, _, _ in equivalent(rows))
-    return dict(programs=len(rows), unique=len({r["source"] for r in rows}),
-                history_sources=check_history(rows), pairs=dict(counts),
-                diagnostic=sum(r["diagnostic"] for r in rows))
-
-
-def freeze(root):
+def freeze(root, registration):
     meta = provenance()
-    rows = generate()
-    info = audit(rows)
-    tok, _, runtime = tokenizer()
+    spec = ModelSpec(**registration["model"])
+    if registration["shared"]:
+        shared = root.parent/"shared"
+        checksum, shared_meta = unseal(shared)
+        source = shared/"programs.jsonl"
+        require(checksum == registration["shared"] and sha256(source) == shared_meta["programs"],
+                "shared data or manifest changed")
+        rows = [json.loads(line) for line in source.read_text().splitlines()]
+        info = shared_meta["audit"]
+    else:
+        rows = generate()
+        info = audit(rows)
+    tok, _, runtime = tokenizer(spec)
     files = {}
     atomic_text(root/"programs.jsonl", lines(rows))
     files["programs.jsonl"] = sha256(root/"programs.jsonl")
     sizes = {}
     for stage, count in CONFIG["counts"].items():
-        plan = [encode(tok, q) for q in questions(rows, stage)]
+        plan = [encode(tok, q, spec.adapter) for q in questions(rows, stage)]
         require(len(plan) == len({q["id"] for q in plan}) == count, "question count")
         sizes[stage] = lengths(plan, rows)
         path = root/f"{stage}.plan.jsonl"
         atomic_text(path, lines(plan))
         files[path.name] = sha256(path)
-    manifest = dict(**meta, runtime=runtime, audit=info, tokenization=sizes, files=files)
-    atomic_json(root/"manifest.json", manifest)
-    atomic_text(root/"manifest.sha256", sha256(root/"manifest.json")+"\n")
-    print(json.dumps(dict(audit=info, tokenization=sizes, commit=meta["commit"]), indent=2))
+    seal(root, dict(**meta, registration=registration, runtime=runtime,
+                    audit=info, tokenization=sizes, files=files))
+    print(json.dumps(dict(audit=info, tokenization=sizes, commit=meta["commit"],
+                          model=registration["key"]), indent=2))
 
 
-def validate(root):
-    frozen = sha256(root/"manifest.json")
-    require(frozen == (root/"manifest.sha256").read_text().strip(), "manifest mutated")
-    man = read(root/"manifest.json")
+def validate(root, registration):
+    frozen, man = unseal(root)
+    require(man["registration"] == registration, "different model or shared design")
+    require(man["runtime"]["tokenizer_revision"] == registration["model"]["revision"],
+            "wrong tokenizer revision")
+    if registration["shared"]:
+        shared, shared_meta = unseal(root.parent/"shared")
+        require(registration["shared"] == shared and
+                shared_meta["programs"] == man["files"]["programs.jsonl"], "shared manifest mismatch")
     for k, value in provenance().items():
         require(man[k] == value, f"frozen {k} changed")
     rows = generate()
@@ -128,26 +86,6 @@ def validate(root):
         lengths(plan, rows)
         plans[stage] = plan
     return frozen, rows, plans, man
-
-
-def cuda_scorer(man):
-    import torch
-    from transformers import AutoModelForCausalLM
-    from truth_cell_scores import score_candidates
-    _, path, runtime = tokenizer()
-    require(runtime == man["runtime"], "runtime or tokenizer changed")
-    require(torch.cuda.device_count() == 1 and torch.cuda.is_bf16_supported(),
-            "expose one BF16 CUDA device")
-    model = AutoModelForCausalLM.from_pretrained(
-        path, dtype=torch.bfloat16, device_map={"": "cuda"}, local_files_only=True,
-        use_safetensors=True).eval()
-    require(model.dtype == torch.bfloat16 and model.device.type == "cuda", "device/dtype")
-    model.requires_grad_(False)
-
-    def score(q):
-        return score_candidates(model, [(q["prompt_ids"], q["candidate_ids"])], 1)[0]
-
-    return score, dict(gpu=torch.cuda.get_device_name(0), cuda=torch.version.cuda)
 
 
 def stage_data(root, stage, plan, frozen, get_score=None):
@@ -185,15 +123,15 @@ def stage_data(root, stage, plan, frozen, get_score=None):
     checksum = digest(data)
     if not seal.exists() and get_score is not None:
         atomic_text(seal, checksum+"\n")
-    require(not seal.exists() or seal.read_text().strip() == checksum, "stage seal mismatch")
+    require(seal.is_file() and seal.read_text().strip() == checksum, "missing or invalid stage seal")
     out = root/"analysis"/stage
     out.mkdir(parents=True, exist_ok=True)
     atomic_text(out/"paired.jsonl", lines(answers))
     return answers, out
 
 
-def pipeline(root, collect=False):
-    frozen, rows, plans, man = validate(root)
+def pipeline(root, registration, collect=False):
+    frozen, rows, plans, man = validate(root, registration)
     raw_root = root/"raw"
     if raw_root.exists():
         require(all(p.name in plans and p.is_dir() for p in raw_root.iterdir()),
@@ -203,7 +141,7 @@ def pipeline(root, collect=False):
     def get_score():
         nonlocal scorer
         if scorer is None:
-            scorer, hardware = cuda_scorer(man)
+            scorer, hardware = cuda_scorer(ModelSpec(**registration["model"]), man["runtime"])
             env = root/"hardware.json"
             if env.exists():
                 require(read(env) == hardware, "hardware changed on resume")
@@ -217,7 +155,7 @@ def pipeline(root, collect=False):
     primary, out = stage("primary")
     gate = analyze_qf(rows, primary, out)
     atomic_json(out/"gate.json", gate)
-    result = dict(commit=man["commit"], manifest=frozen, stage1=gate, stage2=None,
+    result = dict(commit=man["commit"], manifest=frozen, registration=registration, stage1=gate, stage2=None,
                   counts={"primary": len(plans["primary"])}, status="NO_GO")
     if gate["path"] is None:
         for name in ("diagnosis", "plain"):
@@ -238,7 +176,7 @@ def report(root, result):
     atomic_json(root/"decision.json", result)
     text = ["# LSF confirmatory pilot", "", f"**{result['status']}**", ""]
     if "stage1" in result:
-        text.extend([f"Commit `{result['commit']}`", "", f"Stage 1 path: {result['stage1']['path'] or 'none'}",
+        text.extend([f"Model {result['registration']['key']}", "", f"Commit `{result['commit']}`", "", f"Stage 1 path: {result['stage1']['path'] or 'none'}",
                      f"  \nScores: {sum(result['counts'].values())} {result['counts']}",
                      "  \nStage 2: " + ("skipped" if result["stage2"] is None else
                                          ("passed" if result["stage2"]["passed"] else "failed"))])
@@ -263,18 +201,31 @@ def report(root, result):
     atomic_text(root/"SUMMARY.md", "\n".join(text)+"\n")
 
 
-def execute(action, root):
+def execute(action, root, registration=None):
+    if registration is None:
+        registration = binding("qwen32", load_suite().models["qwen32"], None)
     if action == "freeze":
         root.mkdir(parents=True, exist_ok=False)
+    if action in ("prepare", "resume"):
+        root.mkdir(parents=True, exist_ok=True)
     require(root.is_dir(), "run directory missing")
     with (root/".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
-            report(root, dict(status="INVALID", error="Incomplete or interrupted run"))
-            if action == "freeze":
-                freeze(root)
+            if action == "prepare" and (root/"raw").exists():
+                validate(root, registration)
+                print("Preflight verified existing manifest. Raw scores unchanged.")
                 return
-            result = pipeline(root, collect=action == "run")
+            report(root, dict(status="INVALID", error="Incomplete or interrupted run"))
+            if action in ("prepare", "resume", "freeze") and not (root/"manifest.sha256").exists():
+                require(not (root/"raw").exists() and not (root/"manifest.json").exists(),
+                        "refusing to re-freeze an existing collection")
+                freeze(root, registration)
+            if action in ("prepare", "freeze"):
+                validate(root, registration)
+                report(root, dict(status="FROZEN", error="Ready for inference"))
+                return
+            result = pipeline(root, registration, collect=action in ("run", "resume"))
             report(root, result)
             print(result["status"], result["counts"])
         except Exception as error:
@@ -282,14 +233,35 @@ def execute(action, root):
             raise
 
 
-if __name__ == "__main__":
+def main():
+    from lsf_suite import launch, worker
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("audit", "freeze", "run", "analyze"))
-    parser.add_argument("root", nargs="?", type=Path)
+    parser.add_argument("action", choices=("audit", "freeze", "run", "analyze", "freeze-all",
+                                           "run-all", "analyze-all", "_worker"))
+    parser.add_argument("root", nargs="?", type=Path, help="legacy single Qwen32 directory")
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--out", type=Path, help="suite directory (default runs/lsf-confirm-v1)")
+    parser.add_argument("--model", help="one model key in the suite")
+    parser.add_argument("--phase", choices=("prepare", "resume", "analyze"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.action == "audit":
+        load_suite(args.config)
         print(audit(generate()))
-    elif args.root is None:
-        parser.error("run directory required")
-    else:
+    elif args.root is not None:
+        if args.model or args.out or args.action not in ("run", "freeze", "analyze") or args.config != DEFAULT_CONFIG:
+            parser.error("positional directory is only for the original Qwen32 commands")
         execute(args.action, args.root.resolve())
+    elif args.action == "_worker":
+        try:
+            worker(args, execute)
+        except Exception as exc:
+            raise SystemExit(f"{args.model}: {type(exc).__name__}: {exc}") from exc
+    else:
+        if args.action.endswith("-all") == bool(args.model):
+            parser.error("use either an -all action or a single --model")
+        root = (args.out or Path("runs/lsf-confirm-v1")).resolve()
+        launch(args.action.split("-")[0], root, args.config.resolve(), args.model)
+
+
+if __name__ == "__main__":
+    main()

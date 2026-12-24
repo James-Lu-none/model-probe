@@ -1,0 +1,37 @@
+# Immutable Hub snapshots. All models run BF16, GPU-only, with no remote code.
+models:
+  qwen32:
+    model_id: Qwen/Qwen2.5-Coder-32B-Instruct
+    revision: 381fc969f78efac66bc87ff7ddeadb7e73c218a7
+    adapter: huggingface
+    gpus: 1
+  llama8:
+    model_id: meta-llama/Llama-3.1-8B-Instruct
+    revision: 0e9e39f249a16976918f6564b8830bc894c89659
+    adapter: huggingface
+    gpus: 1
+  llama70:
+    model_id: meta-llama/Llama-3.3-70B-Instruct
+    revision: 6f6073b423013f6a7d4d9f39144961bfbfbc386b
+    adapter: huggingface
+    gpus: 2
+  devstral24:
+    model_id: mistralai/Devstral-Small-2505
+    revision: c2a9d81a2989af566682b4cecc828c84556076c5
+    adapter: mistral
+    gpus: 1
+  qwen72:
+    model_id: Qwen/Qwen2.5-72B-Instruct
+    revision: 495f39366efef23836d0cfae4fbe635880d2be31
+    adapter: huggingface
+    gpus: 2
+  qwen7:
+    model_id: Qwen/Qwen2.5-Coder-7B-Instruct
+    revision: c03e6d358207e414f1eca0bb1891e29f1db0e242
+    adapter: huggingface
+    gpus: 1
+  qwen14:
+    model_id: Qwen/Qwen2.5-Coder-14B-Instruct
+    revision: aedcc2d42b622764e023cf882b6652e646b95671
+    adapter: huggingface
+    gpus: 1

@@ -18,8 +18,6 @@ CONFIG = dict(design="lsf-confirmatory-v1.0+extensions", numpy="2.3.5",
               layout=["right_h", "right_k", "W", "p", "pu", "Tu", "N"],
               totals=[6, 7, 8, 10, 6, 6, 3], order="t,u,z (000..111)",
               counts=dict(primary=2048, diagnosis=1920, plain=2048),
-              model="Qwen/Qwen2.5-Coder-32B-Instruct",
-              revision="381fc969f78efac66bc87ff7ddeadb7e73c218a7",
               dtype="bfloat16", device="cuda")
 BITS = tuple(itertools.product(range(2), repeat=3))
 PAIR_COUNTS = {"ET": 256, "RT": 256, "GC": 128}
