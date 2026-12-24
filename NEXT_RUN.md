@@ -1,46 +1,31 @@
-# LSF Levels 1｜工作站執行
+# LSF confirmatory v1.0 工作站執行
 
-分支 `codex/lsf-levels-1`。程式會自行生成 D0–D4 題組。沿用原版 7B CUDA BF16 pilot 的設定與工作站環境，兩個模型都重新收集。保留舊 run。
+使用乾淨的 `codex/lsf-confirmatory-v1` checkout、原 a6eff05 的 CUDA BF16 環境與單張 H100。NumPy 固定 2.3.5。使用本機快取的 Qwen2.5-Coder-32B-Instruct，revision `381fc969f78efac66bc87ff7ddeadb7e73c218a7`。不需要 PARENT。只跑此模型，不收 hidden states、不做 probe。
 
-## 1. CPU 驗收
-
-在專案根目錄執行。PARENT 指向含 config.yaml 的原始 pilot 目錄，OUT 指向全新輸出目錄。
+在 repo 根目錄設定全新 OUT。CPU 測試使用合成分數，正式結果只看 OUT。
 
 ```bash
 set -euo pipefail
-test -f "$PARENT/config.yaml"
-test ! -e "$OUT"
+export CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1
 export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1
-python -m pytest -q -rs tests
-python src/lsf_levels.py --output "$OUT/check"
-python - "$OUT/check" <<'PY'
-import hashlib, json, sys
-from pathlib import Path
-root = Path(sys.argv[1])
-audit = json.loads((root / "audit.json").read_text())
-data = (root / "inputs.jsonl").read_bytes()
-assert hashlib.sha256(data).hexdigest() == audit["sha256"] == "1542673183779703a8cf48bf9273bbcf3a0d7ceda67f16a894f54c0981ad054f"
-assert audit["counts"] == {"F": 3072, "easy": 102, "S": 96, "L": 96}
-assert audit["sources"] == 1680 and not audit["diagnostic_flags"]
-print("CPU checks passed")
-PY
+export OUT="$PWD/runs/lsf-confirm-$(git rev-parse --short HEAD)"
+test ! -e "$OUT"
+test -z "$(git status --porcelain -- src)"
+python -m unittest discover -s tests -p 'test_lsf_confirm.py' -v
+python src/lsf_confirm.py audit
+python src/lsf_confirm.py freeze "$OUT"
+python src/lsf_confirm.py run "$OUT"
 ```
 
-確認新增的 7 項測試都通過。若驗收失敗，先回報原因。
+核對 512 程式、128 診斷、ET/RT/GC 配對 256/256/128。freeze 只驗 tokenizer 與凍結輸入，未完成時顯示 INVALID。run 先跑 2,048 筆；第一關未通過自動停止，只在通過後追加 1,920 筆診斷與 2,048 筆 Plain QF。不可改門檻或以 Plain 補救。正常中斷以相同環境與 OUT 重下 run，只補缺 ID。驗證失敗或其他 INVALID 停止並回報，不清檔、不改 seed、不重跑已收集 ID。
 
-## 2. 每個模型各執行一次
-
-依次設定 MODEL 為 `qwen32`（單卡）和 `qwen72`（僅兩張可見 GPU，每卡至少 74 GiB 可用）。以下命令在同一環境執行。
+CPU 重算、核對判決與打包整個 OUT，包含逐題 raw 與 frozen plans。只回傳壓縮檔與 SHA256，不提交結果。
 
 ```bash
-RUN="$OUT/$MODEL"
-python src/lsf_levels_run.py collect --model "$MODEL" --parent "$PARENT" --output "$RUN"
-cmp "$OUT/check/inputs.jsonl" "$RUN/inputs.jsonl"
-python src/lsf_levels_run.py probe --run "$RUN"
+cp "$OUT/decision.json" "$OUT/before-replay.json"
+python src/lsf_confirm.py analyze "$OUT"
+cmp "$OUT/before-replay.json" "$OUT/decision.json"
+cat "$OUT/SUMMARY.md"
+tar -C "$(dirname "$OUT")" -czf "$OUT.tar.gz" "$(basename "$OUT")"
+sha256sum "$OUT.tar.gz"
 ```
-
-每模型核對 raw 12,876 筆、paired 6,438 筆、hidden 首維 1,536、probe predictions 1,536 筆。easy、L、S 只作校準。正式 F 題組分開問 QF、QN。probe 的 within 留出外層運算，split 留出模板家族。比較相同測試題時使用 common，另列 full。只用 dev 選層與 C。
-
-## 3. 回傳結果
-
-回傳 check 與兩個模型的輸出，包含 behavior.csv、probes/probe_scores.csv、逐筆預測、collection.json、commit、執行命令、測試及異常紀錄。hidden.npy 留在工作站，保留雜湊。按題組整理行為及兩種 probe 的表現，暫不做 activation patching。
