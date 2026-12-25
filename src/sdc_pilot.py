@@ -3,6 +3,7 @@ import argparse
 from dataclasses import asdict
 import fcntl
 import json
+import os
 from pathlib import Path
 
 from adapters.base import cuda_scorer, encode, tokenizer
@@ -15,11 +16,25 @@ from sdc_data import COUNTS, STAGES, audit, generate, questions
 from sdc_stats import PROTOCOL, analyze
 
 
+# EXPLORATORY replication checkpoints, selected with SDC_MODEL. The preregistered pilot is qwen32.
+# Devstral is excluded: its Tekken encoder has no HF chat template for the multi-turn readout.
+EXPLORATORY = ("qwen7", "qwen14", "llama8", "qwen72", "llama70")
+
+
+def model_key():
+    return os.environ.get("SDC_MODEL", "qwen32")
+
+
 def model():
-    spec = load_suite().models["qwen32"]
-    require((spec.model_id, spec.revision, spec.adapter, spec.gpus) ==
-            ("Qwen/Qwen2.5-Coder-32B-Instruct", "381fc969f78efac66bc87ff7ddeadb7e73c218a7",
-             "huggingface", 1), "unexpected checkpoint or layout")
+    key = model_key()
+    require(key == "qwen32" or key in EXPLORATORY, f"unsupported SDC model {key!r}")
+    spec = load_suite().models[key]
+    if key == "qwen32":
+        require((spec.model_id, spec.revision, spec.adapter, spec.gpus) ==
+                ("Qwen/Qwen2.5-Coder-32B-Instruct", "381fc969f78efac66bc87ff7ddeadb7e73c218a7",
+                 "huggingface", 1), "unexpected checkpoint or layout")
+    else:
+        require(spec.adapter == "huggingface", "unsupported adapter")
     return spec
 
 

@@ -60,7 +60,7 @@ def verify_source(root, identity, rows, items):
         require(sha256(src/name) == manifest["files"][name], "mutated input "+name)
     require(lines(rows.values()) == (src/"programs.jsonl").read_text()
             and lines(items) == (src/"questions.jsonl").read_text(), "changed design")
-    answers = dict(R0=original.old_answers(jsonl(src/"R0.jsonl"), items))
+    answers = dict(R0=original.old_answers(jsonl(src/"R0.jsonl"), items, original.seals_from(manifest)))
     for mode in ("P", *MODES):
         answers[mode], neutral = original.collect_mode(src, mode, rows, items, frozen, manifest, None)
         if mode in MODES:

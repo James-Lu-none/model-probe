@@ -31,6 +31,10 @@ def readout_prompts(plan, work, neutral):
     return prompts
 
 
+def pad_id(tok):
+    return tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+
+
 class Backend:
     def __init__(self, spec, runtime):
         import torch
@@ -40,21 +44,29 @@ class Backend:
         self.tok, path, actual = tokenizer(spec)
         require(actual == runtime, "runtime or tokenizer drift")
         devices = placement(spec, path, torch)
+        self.gpus = spec.gpus
         self.net = AutoModelForCausalLM.from_pretrained(
             path, dtype=torch.bfloat16, device_map=devices, local_files_only=True,
             use_safetensors=True, trust_remote_code=False).eval()
         self.net.requires_grad_(False)
-        require(all(p.dtype == torch.bfloat16 and p.device.type == "cuda" and p.device.index == 0
-                    for p in self.net.parameters()), "unexpected precision or offload")
+        require(all(p.dtype == torch.bfloat16 and p.device.type == "cuda" for p in self.net.parameters())
+                and {p.device.index for p in self.net.parameters()} == set(range(spec.gpus))
+                and self.net.device == self.net.get_input_embeddings().weight.device,
+                "unexpected precision, layout or offload")
+        # Llama has no pad token. Left padding is masked, and positions after EOS are cut, so
+        # padding with the chat EOS cannot change any generated or scored token.
+        pad = pad_id(self.tok)
         self.config = GenerationConfig(do_sample=False, num_beams=1, use_cache=True,
-                                       pad_token_id=self.tok.pad_token_id,
+                                       pad_token_id=pad,
                                        eos_token_id=self.net.generation_config.eos_token_id)
         eos = self.config.eos_token_id
         self.stops = sorted(set((eos if isinstance(eos, list) else [eos]) + [self.tok.eos_token_id]))
-        require(self.tok.pad_token_id is not None and self.tok.eos_token_id in
-                (eos if isinstance(eos, list) else [eos]), "unexpected Qwen end tokens")
+        require(pad is not None and self.tok.eos_token_id in
+                (eos if isinstance(eos, list) else [eos]), "unexpected end tokens")
         self.hardware = dict(gpu=torch.cuda.get_device_name(0), cuda=torch.version.cuda,
-                             eos=self.stops, pad=self.tok.pad_token_id)
+                             eos=self.stops, pad=pad)
+        if spec.gpus > 1:
+            self.hardware.update(gpus=spec.gpus, placement={k: str(v) for k, v in devices.items()})
 
     def generate(self, plans):
         torch = self.torch
@@ -65,7 +77,7 @@ class Backend:
         for p in plans:
             ids = p["prompt_ids"]
             missing = width-len(ids)
-            inputs.append([self.tok.pad_token_id]*missing + ids)
+            inputs.append([pad_id(self.tok)]*missing + ids)
             masks.append([0]*missing+[1]*len(ids))
         with torch.inference_mode():
             seq = self.net.generate(input_ids=torch.tensor(inputs, device=self.net.device),

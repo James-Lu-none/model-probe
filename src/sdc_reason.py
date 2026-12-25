@@ -1,6 +1,7 @@
 """Freeze, run and replay the complete SDC reasoning comparison."""
 import argparse
 from collections import defaultdict
+from dataclasses import asdict
 import fcntl
 import json
 from pathlib import Path
@@ -10,7 +11,7 @@ from experiment import atomic_json, atomic_text, sha256
 from lsf_confirm_data import require
 from lsf_confirm_io import digest, lines, read, seal, unseal
 from lsf_confirm_stats import paired
-from sdc_pilot import identity as sdc_identity, model
+from sdc_pilot import identity as sdc_identity, model, model_key
 from sdc_reason_backend import Backend
 from sdc_reason_design import (BASE, BATCH, MODES, NEUTRAL, PROTOCOL, R0_MANIFEST, R0_SEALS,
                                STAGES, dataset, parse, plan_item, table_result, tokens)
@@ -21,10 +22,29 @@ def identity():
     return dict(sdc_identity(), protocol=PROTOCOL, counts=PROTOCOL["budget"])
 
 
+def baseline_seals(root):
+    """qwen32 uses the pinned c93a5c2 seals. Exploratory models use their own sealed pilot."""
+    if model_key() == "qwen32":
+        return R0_SEALS
+    return {s: (root/f"{s}.sha256").read_text().strip() for s in STAGES}
+
+
+def seals_from(manifest):
+    if model_key() == "qwen32":
+        require("baseline_seals" not in manifest, "unexpected baseline seals")
+        return R0_SEALS
+    return manifest["baseline_seals"]
+
+
 def baseline(root, items):
     """Read only the exact original freeze. No writes or calls to its pipeline."""
     checksum, manifest = unseal(root)
-    require(checksum == R0_MANIFEST and manifest["commit"] == BASE, "wrong SDC baseline")
+    if model_key() == "qwen32":
+        require(checksum == R0_MANIFEST and manifest["commit"] == BASE, "wrong SDC baseline")
+    else:
+        # The exploratory pilot must come from this exact code and checkpoint.
+        require(manifest["commit"] == sdc_identity()["commit"] and manifest["model"] == asdict(model()),
+                "wrong SDC baseline")
     for stage in STAGES:
         path = root/f"{stage}.plan.jsonl"
         require(sha256(path) == manifest["files"][path.name], "baseline plan changed")
@@ -41,12 +61,13 @@ def baseline(root, items):
             yield entry
 
 
-def old_answers(entries, items):
+def old_answers(entries, items, seals=None):
+    seals = R0_SEALS if seals is None else seals
     raw = {e["id"]: e for e in entries}
     require(len(entries) == len(raw) == 4720, "R0 coverage")
     for stage in STAGES:
         subset = {q["id"]: raw[q["id"]] for it in items if it["stage"] == stage for q in it["pair"]}
-        require(digest(subset) == R0_SEALS[stage], f"wrong {stage} raw baseline")
+        require(digest(subset) == seals[stage], f"wrong {stage} raw baseline")
     return paired([q for it in items for q in it["pair"]], raw)
 
 
@@ -54,7 +75,8 @@ def freeze(root, original):
     meta = identity()
     rows, items = dataset()
     old = list(baseline(original, items))
-    old_answers(old, items)
+    seals = baseline_seals(original)
+    old_answers(old, items, seals)
     tok, _, runtime = tokenizer(model())
     require(runtime["tokenizer_revision"] == model().revision, "wrong revision")
     _, old_manifest = unseal(original)
@@ -72,8 +94,9 @@ def freeze(root, original):
         save(mode+".plan.jsonl", (plan_item(tok, rows, it, mode) for it in items))
     neutral = tokens(tok, NEUTRAL)
     require(neutral, "empty control")
+    extra = {} if model_key() == "qwen32" else dict(baseline_seals=seals)
     return seal(root, dict(**meta, runtime=runtime, baseline_runtime=old_manifest["runtime"],
-                           neutral=neutral, files=files))
+                           neutral=neutral, files=files, **extra))
 
 
 def batches(items):
@@ -175,7 +198,7 @@ def pipeline(root, collect=False, shard=None):
     require(lines(rows.values()) == (root/"programs.jsonl").read_text() and
             lines(items) == (root/"questions.jsonl").read_text(), "question or source mismatch")
     old = [json.loads(s) for s in (root/"R0.jsonl").read_text().splitlines()]
-    answers = dict(R0=old_answers(old, items))
+    answers = dict(R0=old_answers(old, items, seals_from(manifest)))
     backend = None
     raw = root/"raw"
     if raw.exists():
@@ -254,7 +277,7 @@ def main():
     if args.action == "audit":
         _, items = dataset()
         if args.baseline:
-            old_answers(list(baseline(args.baseline, items)), items)
+            old_answers(list(baseline(args.baseline, items)), items, baseline_seals(args.baseline))
         print(PROTOCOL["budget"])
         return
     if not args.root:
