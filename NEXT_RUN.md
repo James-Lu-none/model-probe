@@ -28,6 +28,17 @@ python src/sdc_reason.py freeze "$SOURCE" --baseline "$BASE"
 python src/sdc_reason.py run "$SOURCE"
 ```
 
+多張同型 H100 可改用分片生成，結果與單卡相同（批次組成固定，每個 checkpoint 獨立）。freeze 後每張卡跑一個 shard，全部結束後一定要再跑一次不帶 --shard 的 run：它會補齊缺漏批次、嚴格檢查全部 checkpoint、封存並產生報告。shard 失敗時寫入 shard-K-of-N.error，修正後重下同一個 shard 或直接跑收尾 run。
+
+```bash
+N=8
+for k in $(seq 0 $((N-1))); do
+  CUDA_VISIBLE_DEVICES=$k python src/sdc_reason.py run "$SOURCE" --shard $k/$N > "$SOURCE.shard$k.log" 2>&1 &
+done
+wait
+CUDA_VISIBLE_DEVICES=0 python src/sdc_reason.py run "$SOURCE"
+```
+
 ### 補算與重算
 
 freeze 驗證舊資料、重現嚴格判決並在 parsing/ 產出 CPU 解析報告。run 不生成新文字，只補算可對齊的原答案位置與有變動的回讀和控制分數。正常中斷用相同環境及 OUT 重下 run。INVALID 時保留現場並回報。嚴格判決不變，寬鬆解析僅作敏感度分析。

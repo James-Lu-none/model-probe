@@ -111,7 +111,7 @@ def evaluate(mode, sample, p, r, pair, hw):
     return answer, score_item(pair, sample["neutral"])
 
 
-def collect_mode(root, mode, rows, items, checksum, manifest, get_backend):
+def collect_mode(root, mode, rows, items, checksum, manifest, get_backend, shard=None):
     plans = [json.loads(s) for s in (root/f"{mode}.plan.jsonl").read_text().splitlines()]
     require([p["question"] for p in plans] == [i["pair"][0]["question"] for i in items], "plan order")
     chunks = list(batches(items))
@@ -121,13 +121,22 @@ def collect_mode(root, mode, rows, items, checksum, manifest, get_backend):
     if get_backend and not boundary.exists():
         directory.mkdir(parents=True, exist_ok=True)
     require(directory.is_dir(), "missing "+mode)
-    require({p.name for p in directory.iterdir()} <= {f"{i:04d}.json" for i in range(len(chunks))},
-            "unexpected checkpoint")
+    # Concurrent shards may leave atomic_text temporaries in flight; the unsharded
+    # finalizing run always checks the directory strictly.
+    names = {p.name for p in directory.iterdir() if not (shard and p.name.startswith("tmp"))}
+    require(names <= {f"{i:04d}.json" for i in range(len(chunks))}, "unexpected checkpoint")
+    if shard and boundary.exists():
+        return None
+
     hardware = read(env) if env.exists() else None
     records, controls, hashes = {}, {}, []
     for j, indices in enumerate(chunks):
         path = directory/f"{j:04d}.json"
         binding = dict(manifest=checksum, mode=mode, indices=indices)
+        if shard and (path.exists() or j % shard[1] != shard[0]):
+            # Shards only fill their own missing batches. Fixed batch composition keeps each
+            # checkpoint independent of the worker that computed it.
+            continue
         if not path.exists():
             require(get_backend and not boundary.exists(), f"missing {path}")
             backend = get_backend()
@@ -147,6 +156,8 @@ def collect_mode(root, mode, rows, items, checksum, manifest, get_backend):
             records[i], controls[i] = evaluate(mode, sample, plans[i], r, pair, hardware)
         if get_backend and (j+1) % 20 == 0:
             print(mode, j+1, "/", len(chunks), flush=True)
+    if shard:
+        return None
     seal_hash = digest(hashes)
     if not boundary.exists() and get_backend:
         atomic_text(boundary, seal_hash+"\n")
@@ -154,7 +165,7 @@ def collect_mode(root, mode, rows, items, checksum, manifest, get_backend):
     return [records[i] for i in range(len(items))], [controls[i] for i in range(len(items))]
 
 
-def pipeline(root, collect=False):
+def pipeline(root, collect=False, shard=None):
     checksum, manifest = unseal(root)
     for k, v in identity().items():
         require(manifest[k] == v, f"changed {k}")
@@ -183,6 +194,11 @@ def pipeline(root, collect=False):
                 atomic_json(env, backend.hardware)
         return backend
 
+    if shard:
+        require(collect, "shards only collect")
+        for mode in ("P", *MODES):
+            collect_mode(root, mode, rows, items, checksum, manifest, acquire, shard)
+        return None
     for mode in ("P", *MODES):
         answers[mode], neutral = collect_mode(root, mode, rows, items, checksum, manifest,
                                               acquire if collect else None)
@@ -191,14 +207,24 @@ def pipeline(root, collect=False):
     return report(root, rows, answers, checksum, manifest["commit"])
 
 
-def execute(root, action, original=None):
+def execute(root, action, original=None, shard=None):
     if action == "freeze":
         require(original and original.is_dir(), "provide --baseline pointing to the original SDC directory")
         root.mkdir(parents=True, exist_ok=False)
         (root/".reason-run").touch()
     require((root/".reason-run").is_file(), "not a reasoning run")
+    require(shard is None or action == "run", "--shard applies to run only")
     with (root/".reason-lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Shards share the lock with each other but never with a finalizing run.
+        fcntl.flock(lock, (fcntl.LOCK_SH if shard else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        if shard:
+            try:
+                pipeline(root, True, shard)
+            except Exception as exc:
+                atomic_text(root/f"shard-{shard[0]}-of-{shard[1]}.error", str(exc)+"\n")
+                raise
+            print(f"SHARD {shard[0]}/{shard[1]} done; finish with an unsharded run")
+            return
         try:
             if action == "freeze":
                 print("FROZEN", freeze(root, original), PROTOCOL["budget"])
@@ -217,7 +243,14 @@ def main():
     parser.add_argument("action", choices=("audit", "freeze", "run", "analyze"))
     parser.add_argument("root", nargs="?", type=Path)
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--shard", help="K/N: run only batches j with j %% N == K (run action)")
     args = parser.parse_args()
+    shard = None
+    if args.shard:
+        k, _, n = args.shard.partition("/")
+        if not (k.isdigit() and n.isdigit() and 0 <= int(k) < int(n)):
+            parser.error("--shard must be K/N with 0 <= K < N")
+        shard = (int(k), int(n))
     if args.action == "audit":
         _, items = dataset()
         if args.baseline:
@@ -227,7 +260,7 @@ def main():
     if not args.root:
         parser.error("run directory required")
     try:
-        execute(args.root, args.action, args.baseline)
+        execute(args.root, args.action, args.baseline, shard)
     except Exception as exc:
         raise SystemExit(f"INVALID {exc}") from exc
 

@@ -218,3 +218,71 @@ class Design(unittest.TestCase):
             (root/"R2.plan.jsonl").write_text("")
             with self.assertRaisesRegex(ValueError,"mutated"):
                 run.execute(root,"analyze")
+
+    def test_shards_match_single_run(self):
+        """K/N shards plus an unsharded finalizing run give byte-identical outputs."""
+        tok = Tokens()
+        lookup, rows = self.lookup, self.rows
+        calls = []
+
+        class CPU:
+            hardware = dict(eos=[0], gpu="fake")
+
+            def __init__(self, *args):
+                pass
+
+            def collect(self, mode, plans, neutral):
+                calls.append(mode)
+                results = []
+                for p in plans:
+                    pair = lookup[p["question"]]
+                    q = pair[0]
+                    yes = q["gold"] if mode == "R2" else 0
+                    result = dict(scores=[logp(t, yes) for t in pair])
+                    if mode != "P":
+                        text = work(rows[q["program"]]) if len(pair) == 2 and mode == "R2" else "Calculation.\n"
+                        text += "FINAL: "+(str(yes) if len(pair) == 1 else ("Yes" if yes else "No"))
+                        result.update(split_response(tok, design.tokens(tok, text)+[0], [0], p["budget"], len(pair) == 1))
+                        result["neutral"] = [logp(t, 0) for t in pair]
+                    results.append(result)
+                return results
+
+        history = {s: {q["id"]: dict(id=q["id"], logp=logp(q, 0)) for it in self.items if it["stage"] == s
+                       for q in it["pair"]} for s in design.STAGES}
+        synthetic = [v for h in history.values() for v in h.values()]
+
+        def tree(root):
+            return {str(p.relative_to(root)): run.sha256(p) for p in sorted(root.rglob("*"))
+                    if p.is_file() and not p.name.startswith((".", "shard-"))}
+
+        with tempfile.TemporaryDirectory() as td, redirect_stdout(io.StringIO()), \
+                patch.object(run, "R0_SEALS", {s: digest(h) for s, h in history.items()}), \
+                patch.object(run, "baseline", return_value=synthetic), patch.object(run, "Backend", CPU), \
+                patch.object(run, "tokenizer", side_effect=lambda s: (tok, None, dict(
+                    tokenizer_revision=s.revision, template="test"))):
+            seal(Path(td), dict(runtime=dict(template="test")))
+            single, sharded = Path(td)/"single", Path(td)/"sharded"
+            for root in (single, sharded):
+                run.execute(root, "freeze", Path(td))
+            run.execute(single, "run")
+            calls.clear()
+            with self.assertRaisesRegex(ValueError, "run only"):
+                run.execute(sharded, "analyze", shard=(0, 3))
+            for k in range(3):
+                run.execute(sharded, "run", shard=(k, 3))
+            self.assertEqual(len(calls), 3*442)
+            self.assertFalse((sharded/"decision.json").exists())
+            self.assertFalse(any((sharded/f"{m}.sha256").exists() for m in ("P", *design.MODES)))
+            run.execute(sharded, "run", shard=(1, 3))  # idempotent: nothing left to do
+            self.assertEqual(len(calls), 3*442)
+            with patch.object(run, "Backend", side_effect=AssertionError):
+                run.execute(sharded, "run")
+            self.assertEqual(tree(single), tree(sharded))
+            # A missing shard is completed by the finalizing run, never silently skipped.
+            partial = Path(td)/"partial"
+            run.execute(partial, "freeze", Path(td))
+            run.execute(partial, "run", shard=(0, 2))
+            with self.assertRaisesRegex(ValueError, "missing"):
+                run.execute(partial, "analyze")
+            run.execute(partial, "run")
+            self.assertEqual(tree(single), tree(partial))
