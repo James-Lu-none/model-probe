@@ -5,12 +5,14 @@ from itertools import product
 from sdc_reason_design import parse as strict_parse
 
 # An answer must be a terminal statement. No search for a convenient Yes/No in the work.
-_MARK = r"[\s*`_#>]*"
+_MARK = r"[\s*`_#>\"'“‘(]*"
 _LABEL = (r"(?:(?:therefore|thus|hence|so|in conclusion)[, ]+)?"
           r"(?:the\s+)?(?:final(?:\s+answer)?|answer)(?:[ \t*_`]*(?:is\b|[:=：]))")
 _HEAD = re.compile(r"(?im)(?:^|(?<=[.!?])[ \t]+)[ \t*`_#>]*" + _LABEL)
-_VALUE = re.compile(_MARK+r"(?P<value>yes|no|[01])(?=[\s.*`_!。]|$)", re.I)
-_END = re.compile(r"[\s.*`_!。]*")
+# A value may be followed by clause punctuation ("yes, because ..."); terminality is
+# checked separately on the suffix after the last value.
+_VALUE = re.compile(_MARK+r"(?P<value>yes|no|[01])(?=[\s.*`_!。,，;；:：)\]\"'”’]|$)", re.I)
+_END = re.compile(r"[\s.*`_!。)\]\"'”’]*")
 _LEGAL = ({"yes": 1, "no": 0}, {"0": 0, "1": 1})
 
 
@@ -24,15 +26,19 @@ def answer(text, truncated, numeric):
     legal = _LEGAL[int(numeric)]
     if not heads:
         return dict(result, reason="missing_marker")
-    values = [_VALUE.match(text, h.end()) for h in heads]
-    if len(heads) == 1 and values[0] is None:
+    # Phrases such as "the final answer is determined by ..." carry no value. They stay in
+    # the work and are ignored; only heads followed by an explicit value are answers.
+    valued = [(h, v) for h in heads if (v := _VALUE.match(text, h.end()))]
+    if not valued:
+        last = heads[-1]
         # A clear delimiter with an absent answer can still separate useful work.
-        if not text[heads[0].end():].strip():
-            cut = heads[0].start()
+        if not text[last.end():].strip():
+            cut = last.start()
             return dict(result, boundary=cut, reasoning_available=bool(text[:cut].strip()),
                         reason="empty_answer")
         return dict(result, reason="invalid_answer")
-    if any(v is None or v["value"].lower() not in legal for v in values):
+    values = [v for _, v in valued]
+    if any(v["value"].lower() not in legal for v in values):
         return dict(result, reason="invalid_answer")
     if len({v["value"].lower() for v in values}) > 1:
         return dict(result, reason="conflicting_answers")
@@ -40,7 +46,7 @@ def answer(text, truncated, numeric):
     if not _END.fullmatch(text[last.end():]):
         return dict(result, reason="ambiguous_suffix")
     value = legal[last["value"].lower()]
-    cut = heads[0].start()
+    cut = valued[0][0].start()
     old_work, old = strict_parse(text, False, numeric)
     tier = "STRICT" if old == value and old_work == text[:cut] else "RELAXED"
     return dict(result, boundary=cut, reasoning_available=bool(text[:cut].strip()),

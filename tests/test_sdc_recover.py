@@ -138,6 +138,30 @@ class Parsing(unittest.TestCase):
         self.assertEqual(answer("work\nFINAL: **0**",False,True)["natural"],0)
         self.assertEqual(answer("work\nThe answer is NO.",False,False)["natural"],0)
 
+    def test_clause_punctuation_and_valueless_heads(self):
+        # Mid-work conclusions followed by punctuation are answers; the work stops there.
+        text = "Compute.\nSo the answer is yes, because x matters.\nFINAL: Yes"
+        r = answer(text,False,False)
+        self.assertEqual((r["natural"], r["status"]), (1, "RELAXED"))
+        self.assertEqual(text[:r["boundary"]], "Compute.\n")
+        self.assertEqual(text[r["answer_start"]:r["answer_end"]], "Yes")
+        for last in ('FINAL: "Yes"', "FINAL: (Yes)", '**Answer:** "Yes".', "FINAL: 'yes'"):
+            self.assertEqual(answer("work\n"+last,False,False)["natural"],1,last)
+        self.assertEqual(answer("work\nThe answer is 1, so\nFINAL: 1",False,True)["natural"],1)
+        # Heads without a value stay in the work and do not invalidate the answer.
+        text = "The final answer is determined by w.\nwork\nFINAL: No"
+        r = answer(text,False,False)
+        self.assertEqual(r["natural"],0)
+        self.assertEqual(text[:r["boundary"]], "The final answer is determined by w.\nwork\n")
+        r = answer("The answer is: it depends.\nFINAL:",False,False)
+        self.assertEqual(r["reason"],"empty_answer")
+        self.assertTrue(r["reasoning_available"])
+        # Still unresolved: conflicts, non-terminal last answers, illegal values.
+        for text in ("work\nthe answer is yes, but\nFINAL: No", "work\nFINAL: Yes, because",
+                     "work\nAnswer: it depends", "work\nFINAL: Yes\nThe answer is: see above",
+                     "work\nThe answer is 1,\nFINAL: Yes"):
+            self.assertEqual(answer(text,False,False)["natural"],-1,text)
+
     def test_unresolved(self):
         for text in ("work\nmight be Yes", "work\nFinal: 1", "work\nAnswer: yes or no",
                      "work\nFinal: yes\nAnswer: No", "work\nFinal: Yes\nbut actually No",
