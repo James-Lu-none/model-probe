@@ -38,8 +38,8 @@ class ModelSpec:
             raise ValueError("model revision must be a full commit SHA")
         if self.adapter not in {"huggingface", "mistral"}:
             raise ValueError(f"unsupported adapter {self.adapter}")
-        if self.dtype != "bfloat16" or type(self.gpus) is not int or self.gpus not in (1, 2):
-            raise ValueError("expected one or two BF16 GPUs")
+        if self.dtype != "bfloat16" or type(self.gpus) is not int or self.gpus not in (1, 2, 8):
+            raise ValueError("expected one, two or eight BF16 GPUs")
 
 
 @dataclass(frozen=True)

@@ -18,7 +18,7 @@ from sdc_stats import PROTOCOL, analyze
 
 # EXPLORATORY replication checkpoints, selected with SDC_MODEL. The preregistered pilot is qwen32.
 # Devstral is excluded: its Tekken encoder has no HF chat template for the multi-turn readout.
-EXPLORATORY = ("qwen7", "qwen14", "llama8", "qwen72", "llama70")
+EXPLORATORY = ("qwen7", "qwen14", "llama8", "qwen72", "llama70", "qwen235")
 
 
 def model_key():

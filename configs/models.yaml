@@ -35,3 +35,9 @@ models:
     revision: aedcc2d42b622764e023cf882b6652e646b95671
     adapter: huggingface
     gpus: 1
+  # EXPLORATORY, SDC only (not in the LSF suite): MoE, BF16 across 8 GPUs.
+  qwen235:
+    model_id: Qwen/Qwen3-235B-A22B-Instruct-2507
+    revision: ac9c66cc9b46af7306746a9250f23d47083d689e
+    adapter: huggingface
+    gpus: 8

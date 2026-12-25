@@ -20,14 +20,14 @@ class Selection(unittest.TestCase):
         self.assertEqual((spec.model_id, spec.gpus), ("Qwen/Qwen2.5-Coder-32B-Instruct", 1))
 
     def test_exploratory_models_use_pinned_registry(self):
-        expected = {"qwen7": 1, "qwen14": 1, "llama8": 1, "qwen72": 2, "llama70": 2}
+        expected = {"qwen7": 1, "qwen14": 1, "llama8": 1, "qwen72": 2, "llama70": 2, "qwen235": 8}
         for key, gpus in expected.items():
             with patch.dict(os.environ, {"SDC_MODEL": key}):
                 spec = sdc_pilot.model()
                 self.assertEqual(spec.gpus, gpus, key)
                 self.assertEqual(spec.adapter, "huggingface")
                 self.assertEqual(len(spec.revision), 40)
-        for key in ("devstral24", "qwen235", "unknown"):
+        for key in ("devstral24", "unknown"):
             with patch.dict(os.environ, {"SDC_MODEL": key}), self.assertRaises(ValueError):
                 sdc_pilot.model()
 
